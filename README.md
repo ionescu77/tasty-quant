@@ -25,6 +25,8 @@ Tastytrade replaced legacy username/password logins with **OAuth2** (`client_sec
      ```bash
      export TT_SECRET="your-client-secret"
      export TT_REFRESH="your-refresh-token"
+     # Optional: select a specific subaccount (useful if you have multiple accounts)
+     export TT_ACCOUNT="5WX01234"
      ```
    - **Config file** (`~/.config/ttcli/ttcli.cfg`, shared with `tt` CLI):
      ```ini
@@ -35,6 +37,8 @@ Tastytrade replaced legacy username/password logins with **OAuth2** (`client_sec
      ```
    - **Interactive prompt**: if neither is set, running any script in a terminal prompts for both values and offers to save them to `~/.config/ttcli/ttcli.cfg` (`chmod 600`).
 
+**Subaccount selection order** (in [utils.py](utils.py)): `--account` CLI flag → `TT_ACCOUNT` env var → `default-account` in `~/.config/ttcli/ttcli.cfg` → interactive prompt (when multiple open accounts exist).
+
 ---
 
 ## Tools Overview
@@ -44,6 +48,9 @@ Tastytrade replaced legacy username/password logins with **OAuth2** (`client_sec
 Queries your open Tastytrade positions, resolves each option's DXLink streamer symbol, and optionally exports `data/positions-watchlist.csv`.
 
 ```bash
+# List all open Tastytrade subaccounts
+python positions_with_streamer_symbols.py --list-accounts
+
 # Display positions grouped by underlying ticker
 python positions_with_streamer_symbols.py
 
@@ -52,6 +59,9 @@ python positions_with_streamer_symbols.py --export-csv
 
 # Export grouped by individual spread (underlying + expiration + C/P + strikes)
 python positions_with_streamer_symbols.py --group-by spread --export-csv
+
+# Override the selected subaccount
+python positions_with_streamer_symbols.py --account 5WX01234 --group-by spread --export-csv
 ```
 
 > **Tip:** Use `--group-by spread` if you hold multiple spreads on the same underlying (different expirations or strikes) so they are tracked separately instead of being combined.
@@ -80,6 +90,7 @@ A flicker-free terminal dashboard (built with `rich.live.Live`) that streams rea
 - **Directly from your live Tastytrade account (auto-grouped by spread, no CSV needed):**
   ```bash
   python spread-watch-commander.py --live --strategies --details
+  python spread-watch-commander.py --live --account 5WX01234 --strategies --details
   ```
 
 Press `Ctrl+C` to exit cleanly.

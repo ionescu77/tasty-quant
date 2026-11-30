@@ -48,9 +48,24 @@ def compute_spread_groups(positions, options_dict: dict[str, Option]) -> dict[st
     return group_map
 
 
-async def main(export_csv: bool, group_by: str):
+async def main(
+    export_csv: bool,
+    group_by: str,
+    account_number: str | None = None,
+    list_accounts: bool = False,
+):
     console = Console()
     async with await RenewableSession() as sesh:
+        if list_accounts:
+            acc_table = Table(header_style="bold", title="Open Tastytrade Accounts")
+            acc_table.add_column("#", justify="right")
+            acc_table.add_column("Account Number")
+            acc_table.add_column("Nickname")
+            for idx, acc in enumerate(sesh.accounts, start=1):
+                acc_table.add_row(str(idx), acc.account_number, acc.nickname or "")
+            console.print(acc_table)
+            return
+
         table = Table(
             header_style="bold",
             title_style="bold",
@@ -64,7 +79,7 @@ async def main(export_csv: bool, group_by: str):
         table.add_column("Position Type", justify="center")
         table.add_column("Cost", justify="right")
 
-        account = sesh.get_account()
+        account = sesh.get_account(account_number)
         positions = await account.get_positions(sesh, include_marks=True)
         positions.sort(key=lambda pos: pos.symbol)
 
@@ -145,5 +160,22 @@ if __name__ == "__main__":
         default="underlying",
         help="How to assign group_name (default: underlying; use 'spread' to group by expiration/type/strikes).",
     )
+    parser.add_argument(
+        "--account",
+        default=None,
+        help="Account number to query (overrides TT_ACCOUNT and ttcli.cfg default-account).",
+    )
+    parser.add_argument(
+        "--list-accounts",
+        action="store_true",
+        help="List all open Tastytrade subaccounts and exit.",
+    )
     args = parser.parse_args()
-    asyncio.run(main(export_csv=args.export_csv, group_by=args.group_by))
+    asyncio.run(
+        main(
+            export_csv=args.export_csv,
+            group_by=args.group_by,
+            account_number=args.account,
+            list_accounts=args.list_accounts,
+        )
+    )

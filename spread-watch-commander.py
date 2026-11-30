@@ -64,9 +64,11 @@ def calculate_strategy_metrics(df: pd.DataFrame) -> pd.DataFrame:
     return grouped
 
 
-async def load_live_positions_df(session: RenewableSession) -> pd.DataFrame:
+async def load_live_positions_df(
+    session: RenewableSession, account_number: str | None = None
+) -> tuple[pd.DataFrame, str]:
     """Fetch open equity option positions directly from Tastytrade and group by spread."""
-    account = session.get_account()
+    account = session.get_account(account_number)
     positions = await account.get_positions(session, include_marks=True)
     positions.sort(key=lambda pos: pos.symbol)
 
@@ -97,7 +99,7 @@ async def load_live_positions_df(session: RenewableSession) -> pd.DataFrame:
                 "open_price": float(pos.average_open_price),
             }
         )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), account.account_number
 
 
 def build_dashboard(
@@ -225,14 +227,15 @@ def build_dashboard(
 async def async_main(
     data_file: str,
     use_live: bool,
+    account_number: str | None,
     show_strategies: bool,
     show_details: bool,
 ) -> None:
     """Main asynchronous loop to stream quotes and update the terminal dashboard."""
     async with await RenewableSession() as session:
         if use_live:
-            df = await load_live_positions_df(session)
-            source_label = f"Live Account ({session.get_account().account_number})"
+            df, active_account = await load_live_positions_df(session, account_number)
+            source_label = f"Live Account ({active_account})"
         else:
             df = pd.read_csv(data_file)
             source_label = data_file
@@ -314,6 +317,11 @@ def main() -> None:
         action="store_true",
         help="Fetch open positions directly from your Tastytrade account (grouped by spread)",
     )
+    parser.add_argument(
+        "--account",
+        default=None,
+        help="Account number for --live mode (overrides TT_ACCOUNT and ttcli.cfg default-account).",
+    )
     args = parser.parse_args()
 
     if not args.strategies and not args.details:
@@ -324,7 +332,7 @@ def main() -> None:
         show_details = args.details
 
     try:
-        asyncio.run(async_main(args.file, args.live, show_strategies, show_details))
+        asyncio.run(async_main(args.file, args.live, args.account, show_strategies, show_details))
     except KeyboardInterrupt:
         console.print("\n[bold red]Exiting...[/bold red]")
 
