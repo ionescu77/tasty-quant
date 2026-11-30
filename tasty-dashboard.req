@@ -1,4 +1,4 @@
-pandas
-plotly
-streamlit
+pandas>=2.3.0
+plotly>=6.0.0
+streamlit>=1.50.0
 watchdog

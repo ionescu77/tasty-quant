@@ -1,620 +1,570 @@
-import streamlit as st
+from __future__ import annotations
+
+import os
+from datetime import datetime, time, timedelta
+from typing import Dict
+
 import pandas as pd
 import plotly.graph_objs as go
-from plotly.subplots import make_subplots
-import os
-from datetime import datetime, timedelta
+import streamlit as st
 
-# Set the title of the Streamlit app
-st.title("Equity Options Trading Dashboard")
+from strategies import (
+    OptionLeg,
+    StrategyGroup,
+    compute_strategy_metrics,
+    pair_strategies,
+    parse_streamer_symbol,
+)
 
-# Define the path to the data directory
-DATA_DIR = 'data'
+st.set_page_config(
+    page_title="Tastytrade Spread Dashboard",
+    layout="wide",
+)
 
-# Function to load the watchlist
+DATA_DIR = "data"
+WATCHLIST_PATH = os.path.join(DATA_DIR, "positions-watchlist.csv")
+
+
 @st.cache_data
-def load_watchlist(filepath):
-    """Load the positions watchlist CSV."""
+def load_watchlist(filepath: str) -> pd.DataFrame:
+    if not os.path.exists(filepath):
+        return pd.DataFrame(columns=["group_name", "streamer_symbol", "quantity", "open_price"])
     try:
-        df = pd.read_csv(filepath)
-        return df
+        return pd.read_csv(filepath)
     except Exception as e:
         st.error(f"Error loading watchlist: {e}")
-        return pd.DataFrame()
+        return pd.DataFrame(columns=["group_name", "streamer_symbol", "quantity", "open_price"])
 
-# Function to extract all unique symbols from positions-quotes CSV files
+
 @st.cache_data
-def get_all_symbols(data_dir):
-    """Extract all unique group_names from positions-quotes CSV files."""
-    symbols = set()
-    for filename in os.listdir(data_dir):
-        if filename.startswith('positions-quotes') and filename.endswith('.csv'):
-            file_path = os.path.join(data_dir, filename)
-            try:
-                df = pd.read_csv(file_path, usecols=['group_name'])
-                symbols.update(df['group_name'].dropna().unique())
-            except ValueError:
-                st.warning(f"Required column 'group_name' not found in {filename}. Skipping.")
-                continue
-            except Exception as e:
-                st.warning(f"Error reading {filename}: {e}. Skipping.")
-                continue
-    return sorted(list(symbols))
-
-# Function to load and aggregate positions-quotes CSV files
-@st.cache_data
-def load_quotes(symbol, start_date, end_date):
+def build_strategy_catalog(
+    data_dir: str, watchlist_df: pd.DataFrame
+) -> tuple[list[StrategyGroup], dict[str, tuple[datetime.date, datetime.date]], set[str]]:
     """
-    Load and aggregate positions-quotes CSV files for the selected symbol and date range.
+    Scan recorded positions-quotes-*.csv files and pair recorded option legs
+    into distinct StrategyGroups (e.g. Call/Put Debit Spreads), even for older
+    CSVs where group_name was only the underlying ticker.
     """
-    all_quotes = []
-    for filename in os.listdir(DATA_DIR):
-        if filename.startswith('positions-quotes') and filename.endswith('.csv'):
-            # Extract date from filename
-            try:
-                file_date_str = filename.replace('positions-quotes-', '').replace('.csv', '')
-                file_date = datetime.strptime(file_date_str, '%Y%m%d').date()
-            except ValueError:
-                st.warning(f"Filename {filename} does not match expected date format. Skipping.")
-                continue
+    if not os.path.isdir(data_dir):
+        return [], {}, set()
 
-            if start_date <= file_date <= end_date:
-                file_path = os.path.join(DATA_DIR, filename)
-                try:
-                    df = pd.read_csv(file_path)
-                    # Filter by selected symbol
-                    df = df[df['group_name'] == symbol]
-                    all_quotes.append(df)
-                except Exception as e:
-                    st.warning(f"Error loading {filename}: {e}")
-                    continue
-    if all_quotes:
-        combined_quotes = pd.concat(all_quotes, ignore_index=True)
-        # Convert relevant columns to numeric, coercing errors to NaN
-        numeric_cols = ['quantity', 'market_price', 'bid_price', 'ask_price', 'bid_size', 'ask_size']
-        for col in numeric_cols:
-            if col in combined_quotes.columns:
-                combined_quotes[col] = pd.to_numeric(combined_quotes[col], errors='coerce')
-            else:
-                st.warning(f"Column '{col}' not found in quotes data.")
-        return combined_quotes
-    else:
-        return pd.DataFrame()
+    watchlist_lookup: dict[str, tuple[float, float]] = {}
+    active_symbols: set[str] = set()
+    if not watchlist_df.empty and "streamer_symbol" in watchlist_df.columns:
+        for _, row in watchlist_df.iterrows():
+            sym = str(row["streamer_symbol"])
+            active_symbols.add(sym)
+            watchlist_lookup[sym] = (float(row["quantity"]), float(row["open_price"]))
 
-# Function to load and aggregate strategy-mtm CSV files
-@st.cache_data
-def load_strategy_mtm(symbol, start_date, end_date):
-    """
-    Load and aggregate strategy-mtm CSV files for the selected symbol and date range.
-    """
-    all_mtm = []
-    for filename in os.listdir(DATA_DIR):
-        if filename.startswith('strategy-mtm') and filename.endswith('.csv'):
-            # Extract date from filename
-            try:
-                file_date_str = filename.replace('strategy-mtm-', '').replace('.csv', '')
-                file_date = datetime.strptime(file_date_str, '%Y%m%d').date()
-            except ValueError:
-                st.warning(f"Filename {filename} does not match expected date format. Skipping.")
-                continue
-
-            if start_date <= file_date <= end_date:
-                file_path = os.path.join(DATA_DIR, filename)
-                try:
-                    df = pd.read_csv(file_path)
-                    # Filter by selected symbol
-                    df = df[df['group_name'] == symbol]
-                    # Keep only 'timestamp' and 'net_value' columns
-                    if 'timestamp' in df.columns and 'net_value' in df.columns:
-                        df = df[['timestamp', 'net_value']]
-                        all_mtm.append(df)
-                    else:
-                        st.warning(f"Required columns not found in {filename}. Skipping.")
-                except Exception as e:
-                    st.warning(f"Error loading {filename}: {e}")
-                    continue
-    if all_mtm:
-        combined_mtm = pd.concat(all_mtm, ignore_index=True)
-        # Convert 'net_value' to numeric, coercing errors to NaN
-        if 'net_value' in combined_mtm.columns:
-            combined_mtm['net_value'] = pd.to_numeric(combined_mtm['net_value'], errors='coerce')
-        else:
-            st.warning("Column 'net_value' not found in combined MTM data.")
-        return combined_mtm
-    else:
-        return pd.DataFrame()
-
-# Load the watchlist
-watchlist_path = os.path.join(DATA_DIR, 'positions-watchlist.csv')
-watchlist_df = load_watchlist(watchlist_path)
-
-# Extract all symbols from historical data
-historical_symbols = get_all_symbols(DATA_DIR)
-
-# Determine current symbols from watchlist
-current_symbols = watchlist_df['group_name'].dropna().unique()
-
-# Merge symbols from watchlist and historical data, ensuring uniqueness
-all_symbols = sorted(list(set(historical_symbols)))
-
-if not all_symbols:
-    st.error("No symbols found in positions-quotes CSV files.")
-else:
-    # Sidebar - Symbol Selection
-    st.sidebar.header("Filters")
-
-    # Checkbox to toggle between active symbols and all symbols
-    show_active_only = st.sidebar.checkbox("Show Active Symbols Only", value=False)
-
-    if show_active_only:
-        display_symbols = [f"{symbol}*" for symbol in current_symbols]
-        symbol_mapping = {f"{symbol}*": symbol for symbol in current_symbols}
-    else:
-        display_symbols = [f"{symbol}*" if symbol in current_symbols else symbol for symbol in all_symbols]
-        symbol_mapping = {f"{symbol}*": symbol for symbol in current_symbols}
-        symbol_mapping.update({symbol: symbol for symbol in all_symbols if symbol not in current_symbols})
-
-    # Enhanced Symbol Selection with Search Feature
-    selected_symbol_display = st.sidebar.selectbox("Select Symbol", display_symbols)
-    selected_symbol = symbol_mapping.get(selected_symbol_display, selected_symbol_display)
-
-    # Sidebar - Time Range Selection
-    st.sidebar.markdown("### Time Range Selection")
-    time_range_type = st.sidebar.radio("Select Time Range Type", ["All", "Custom"])
-
-    # Function to get available date range for the selected symbol
-    @st.cache_data
-    def get_symbol_date_range(symbol):
-        """Get the minimum and maximum dates available for the selected symbol."""
-        dates = []
-        for filename in os.listdir(DATA_DIR):
-            if filename.startswith('positions-quotes') and filename.endswith('.csv'):
-                try:
-                    file_date_str = filename.replace('positions-quotes-', '').replace('.csv', '')
-                    file_date = datetime.strptime(file_date_str, '%Y%m%d').date()
-                except ValueError:
-                    continue
-                # Check if the symbol exists in this file
-                file_path = os.path.join(DATA_DIR, filename)
-                try:
-                    df = pd.read_csv(file_path, usecols=['group_name'])
-                except ValueError:
-                    continue
-                if symbol not in df['group_name'].values:
-                    continue
-                dates.append(file_date)
-        if dates:
-            return min(dates), max(dates)
-        else:
-            return None, None
-
-    min_available_date, max_available_date = get_symbol_date_range(selected_symbol)
-
-    if time_range_type == "All":
-        # Use the full date range available for the selected symbol
-        start_date = min_available_date if min_available_date else datetime.now().date()
-        end_date = max_available_date if max_available_date else datetime.now().date()
-    else:
-        # Custom date range selected by the user
-        if min_available_date and max_available_date:
-            default_start_date = min_available_date
-            default_end_date = max_available_date
-            start_date = st.sidebar.date_input(
-                "Start Date",
-                min_value=min_available_date,
-                max_value=max_available_date,
-                value=min_available_date
-            )
-            end_date = st.sidebar.date_input(
-                "End Date",
-                min_value=min_available_date,
-                max_value=max_available_date,
-                value=max_available_date
-            )
-        else:
-            # Fallback to last 7 days if date range is unavailable
-            default_end_date = datetime.now().date()
-            default_start_date = default_end_date - timedelta(days=7)
-            start_date = st.sidebar.date_input("Start Date", default_start_date)
-            end_date = st.sidebar.date_input("End Date", default_end_date)
-
-        # Validate date range
-        if start_date > end_date:
-            st.sidebar.error("Start Date must be before End Date.")
-
-    # Sidebar - Timeframe and Interval Selection
-    st.sidebar.markdown("### Timeframe and Interval Selection")
-    timeframe = st.sidebar.selectbox("Select Timeframe", ["All", "Year", "Monthly", "Weekly", "Intraday"])
-    interval = st.sidebar.selectbox(
-        "Select Interval",
-        ["1 Minute", "5 Minutes", "15 Minutes", "30 Minutes", "1 Hour",
-         "Daily", "Weekly", "Monthly"]
+    symbol_info: dict[str, dict] = {}
+    quote_files = sorted(
+        f
+        for f in os.listdir(data_dir)
+        if f.startswith("positions-quotes-") and f.endswith(".csv")
     )
 
-    # Define resampling rule based on interval
-    resample_mapping = {
-        "1 Minute": "min",      # Replaced 'T' with 'min'
-        "5 Minutes": "5min",    # Replaced '5T' with '5min'
-        "15 Minutes": "15min",  # Replaced '15T' with '15min'
-        "30 Minutes": "30min",  # Replaced '30T' with '30min'
-        "1 Hour": "1h",
-        "Daily": "D",
-        "Weekly": "W",
-        "Monthly": "ME",
-    }
+    for filename in quote_files:
+        date_str = filename.replace("positions-quotes-", "").replace(".csv", "")
+        try:
+            file_date = datetime.strptime(date_str, "%Y%m%d").date()
+        except ValueError:
+            continue
 
-    resample_rule = resample_mapping.get(interval, "D")  # Default to Daily if not found
+        file_path = os.path.join(data_dir, filename)
+        try:
+            df = pd.read_csv(file_path, usecols=["streamer_symbol", "quantity", "open_price"])
+        except Exception:
+            continue
 
-    # Load data based on selections
-    quotes_df = load_quotes(selected_symbol, start_date, end_date)
-    strategy_mtm_df = load_strategy_mtm(selected_symbol, start_date, end_date)
+        dedup = df.drop_duplicates(subset=["streamer_symbol"], keep="last")
+        for _, row in dedup.iterrows():
+            sym = str(row["streamer_symbol"])
+            qty = pd.to_numeric(row["quantity"], errors="coerce")
+            open_p = pd.to_numeric(row["open_price"], errors="coerce")
+            if pd.isna(qty):
+                continue
+            open_val = float(open_p) if pd.notna(open_p) else 0.0
 
-    # Check if quote data is available
-    if quotes_df.empty:
-        st.warning("No quote data available for the selected symbol and date range.")
-    else:
-        # Process Quotes DataFrame
-        # Convert 'timestamp' to datetime if not already
-        if 'timestamp' in quotes_df.columns:
-            if not pd.api.types.is_datetime64_any_dtype(quotes_df['timestamp']):
-                try:
-                    quotes_df['timestamp'] = pd.to_datetime(quotes_df['timestamp'], errors='coerce')
-                except Exception as e:
-                    st.error(f"Error parsing timestamps in quotes data: {e}")
-                    quotes_df['timestamp'] = pd.to_datetime(quotes_df['timestamp'], errors='coerce')
-        else:
-            st.error("Column 'timestamp' not found in quotes data.")
-            quotes_df['timestamp'] = pd.NaT
+            entry = symbol_info.get(sym)
+            if entry is None:
+                symbol_info[sym] = {
+                    "qty": float(qty),
+                    "open_price": open_val,
+                    "min_date": file_date,
+                    "max_date": file_date,
+                }
+            else:
+                entry["qty"] = float(qty)
+                if open_val > 0 or entry["open_price"] == 0:
+                    entry["open_price"] = open_val
+                entry["min_date"] = min(entry["min_date"], file_date)
+                entry["max_date"] = max(entry["max_date"], file_date)
 
-        # Drop rows with invalid timestamps
-        quotes_df = quotes_df.dropna(subset=['timestamp'])
-
-        # Calculate mid_price
-        if 'bid_price' in quotes_df.columns and 'ask_price' in quotes_df.columns:
-            quotes_df['mid_price'] = (quotes_df['bid_price'] + quotes_df['ask_price']) / 2
-        else:
-            st.error("Columns 'bid_price' and/or 'ask_price' not found in quotes data.")
-            quotes_df['mid_price'] = pd.NA
-
-        # Ensure 'quantity' exists
-        if 'quantity' not in quotes_df.columns:
-            st.error("Column 'quantity' not found in quotes data.")
-            quotes_df['quantity'] = 0  # Default to 0 to avoid NaN issues
-
-        # Plot Price and Size Evolution Charts
-        st.header(f"Price and Size Evolution for {selected_symbol}")
-
-        # Create a subplot with 4 rows and 1 column
-        fig = make_subplots(
-            rows=4, cols=1,
-            shared_xaxes=True,
-            vertical_spacing=0.08,
-            subplot_titles=(
-                "Long Positions - Price",
-                "Long Positions - Size",
-                "Short Positions - Price",
-                "Short Positions - Size"
+    legs: list[OptionLeg] = []
+    symbol_dates: dict[str, tuple[datetime.date, datetime.date]] = {}
+    for sym, info in symbol_info.items():
+        parsed = parse_streamer_symbol(sym)
+        if parsed is None:
+            continue
+        underlying, exp, opt_type, strike = parsed
+        qty = info["qty"]
+        open_price = info["open_price"]
+        if sym in watchlist_lookup:
+            w_qty, w_open = watchlist_lookup[sym]
+            if open_price == 0:
+                open_price = w_open
+            qty = w_qty
+        legs.append(
+            OptionLeg(
+                streamer_symbol=sym,
+                underlying=underlying,
+                expiration=exp,
+                option_type=opt_type,
+                strike=strike,
+                quantity=qty,
+                open_price=open_price,
             )
         )
+        symbol_dates[sym] = (info["min_date"], info["max_date"])
 
-        # Organize Sidebar Toggles without Expanders
-        st.sidebar.markdown("### Long Position Series")
-        show_long_bid = st.sidebar.checkbox("Show Long Bid Price", value=True, key="long_bid")
-        show_long_ask = st.sidebar.checkbox("Show Long Ask Price", value=True, key="long_ask")
-        show_long_mid = st.sidebar.checkbox("Show Long Mid Price", value=True, key="long_mid")
-        show_long_bid_size = st.sidebar.checkbox("Show Long Bid Size", value=True, key="long_bid_size")
-        show_long_ask_size = st.sidebar.checkbox("Show Long Ask Size", value=True, key="long_ask_size")
+    groups = pair_strategies(legs)
+    group_dates: dict[str, tuple[datetime.date, datetime.date]] = {}
+    active_group_ids: set[str] = set()
+    for grp in groups:
+        dates = [symbol_dates[l.streamer_symbol] for l in grp.legs if l.streamer_symbol in symbol_dates]
+        if dates:
+            group_dates[grp.group_id] = (min(d[0] for d in dates), max(d[1] for d in dates))
+        if all(l.streamer_symbol in active_symbols for l in grp.legs):
+            active_group_ids.add(grp.group_id)
 
-        st.sidebar.markdown("### Short Position Series")
-        show_short_bid = st.sidebar.checkbox("Show Short Bid Price", value=True, key="short_bid")
-        show_short_ask = st.sidebar.checkbox("Show Short Ask Price", value=True, key="short_ask")
-        show_short_mid = st.sidebar.checkbox("Show Short Mid Price", value=True, key="short_mid")
-        show_short_bid_size = st.sidebar.checkbox("Show Short Bid Size", value=True, key="short_bid_size")
-        show_short_ask_size = st.sidebar.checkbox("Show Short Ask Size", value=True, key="short_ask_size")
+    return groups, group_dates, active_group_ids
 
-        st.sidebar.markdown("### Strategy and Data")
-        show_strategy_mtm = st.sidebar.checkbox("Show Strategy MTM Net Price", value=True, key="strategy_mtm")
-        show_data_tables = st.sidebar.checkbox("Show Data Tables for Verification", value=True, key="data_tables")
-        show_acquisition_price = st.sidebar.checkbox("Show Acquisition Price Line", value=True, key="acquisition_price")
 
-        # Calculate Net Acquisition Price for the Selected Symbol
-        acquisition_prices = watchlist_df[watchlist_df['group_name'] == selected_symbol]
-        if not acquisition_prices.empty:
-            net_acquisition_price = (acquisition_prices['quantity'] * acquisition_prices['open_price']).sum()
-            average_open_price = acquisition_prices['open_price'].mean()  # Optional: Average open price
+@st.cache_data
+def load_quotes_for_symbols(
+    data_dir: str,
+    symbols: tuple[str, ...],
+    start_date: datetime.date,
+    end_date: datetime.date,
+) -> pd.DataFrame:
+    """Load positions-quotes CSV rows matching the given streamer symbols in date range."""
+    if not symbols or not os.path.isdir(data_dir):
+        return pd.DataFrame()
+
+    symbol_set = set(symbols)
+    frames = []
+    for filename in sorted(os.listdir(data_dir)):
+        if not (filename.startswith("positions-quotes-") and filename.endswith(".csv")):
+            continue
+        date_str = filename.replace("positions-quotes-", "").replace(".csv", "")
+        try:
+            file_date = datetime.strptime(date_str, "%Y%m%d").date()
+        except ValueError:
+            continue
+        if not (start_date <= file_date <= end_date):
+            continue
+
+        file_path = os.path.join(data_dir, filename)
+        try:
+            df = pd.read_csv(file_path)
+            df = df[df["streamer_symbol"].isin(symbol_set)]
+            if not df.empty:
+                frames.append(df)
+        except Exception:
+            continue
+
+    if not frames:
+        return pd.DataFrame()
+
+    combined = pd.concat(frames, ignore_index=True)
+    combined["timestamp"] = pd.to_datetime(combined["timestamp"], format="ISO8601", utc=True, errors="coerce")
+    combined = combined.dropna(subset=["timestamp"])
+    for col in ("quantity", "open_price", "market_price", "bid_price", "ask_price", "bid_size", "ask_size"):
+        if col in combined.columns:
+            combined[col] = pd.to_numeric(combined[col], errors="coerce")
+
+    if "bid_price" in combined.columns and "ask_price" in combined.columns:
+        valid_ba = combined["bid_price"].notna() & combined["ask_price"].notna()
+        computed_mid = (combined["bid_price"] + combined["ask_price"]) / 2
+        if "market_price" not in combined.columns:
+            combined["market_price"] = computed_mid
         else:
-            net_acquisition_price = None
-            average_open_price = None
-            st.warning("Acquisition price not found for the selected symbol.")
-
-        # Filter Long and Short Positions
-        long_positions = quotes_df[quotes_df['quantity'] > 0]
-        short_positions = quotes_df[quotes_df['quantity'] < 0]
-
-        # Function to plot positions
-        def plot_positions(positions, row_num, bid_price, ask_price, mid_price, bid_size, ask_size, position_type):
-            """
-            Plot price and size for given positions.
-            """
-            if not positions.empty:
-                # Set 'timestamp' as index for resampling
-                positions = positions.set_index('timestamp')
-
-                # Aggregation includes bid_size and ask_size
-                agg = positions.resample(resample_rule).agg({
-                    'bid_price': 'mean',
-                    'ask_price': 'mean',
-                    'mid_price': 'mean',
-                    'bid_size': 'mean',
-                    'ask_size': 'mean'
-                }).reset_index()
-
-                # Plot Prices
-                if bid_price:
-                    color = 'green'
-                    agg_price = agg['bid_price']
-                    fig.add_trace(go.Scatter(
-                        x=agg['timestamp'],
-                        y=agg_price,
-                        mode='lines',
-                        name=f'{position_type} Bid Price',
-                        line=dict(color=color),
-                        showlegend=True
-                    ), row=row_num, col=1)
-
-                if ask_price:
-                    color = 'red'
-                    agg_price = agg['ask_price']
-                    fig.add_trace(go.Scatter(
-                        x=agg['timestamp'],
-                        y=agg_price,
-                        mode='lines',
-                        name=f'{position_type} Ask Price',
-                        line=dict(color=color),
-                        showlegend=True
-                    ), row=row_num, col=1)
-
-                if mid_price:
-                    color = 'blue'
-                    agg_price = agg['mid_price']
-                    fig.add_trace(go.Scatter(
-                        x=agg['timestamp'],
-                        y=agg_price,
-                        mode='lines',
-                        name=f'{position_type} Mid Price',
-                        line=dict(color=color),
-                        showlegend=True
-                    ), row=row_num, col=1)
-
-                # Plot Sizes
-                if bid_size:
-                    color = 'orange'  # Same color for both Long and Short Bid Size
-                    agg_size = agg['bid_size']
-                    fig.add_trace(go.Scatter(
-                        x=agg['timestamp'],
-                        y=agg_size,
-                        mode='lines',
-                        name=f'{position_type} Bid Size',
-                        line=dict(color=color),
-                        showlegend=True
-                    ), row=row_num + 1, col=1)
-
-                if ask_size:
-                    color = 'purple'  # Same color for both Long and Short Ask Size
-                    agg_size = agg['ask_size']
-                    fig.add_trace(go.Scatter(
-                        x=agg['timestamp'],
-                        y=agg_size,
-                        mode='lines',
-                        name=f'{position_type} Ask Size',
-                        line=dict(color=color),
-                        showlegend=True
-                    ), row=row_num + 1, col=1)
-            else:
-                st.info(f"No {position_type} Positions data available for the selected parameters.")
-
-        # Plot Long Positions
-        plot_positions(
-            positions=long_positions,
-            row_num=1,
-            bid_price=show_long_bid,
-            ask_price=show_long_ask,
-            mid_price=show_long_mid,
-            bid_size=show_long_bid_size,
-            ask_size=show_long_ask_size,
-            position_type='Long'
-        )
-
-        # Plot Short Positions
-        plot_positions(
-            positions=short_positions,
-            row_num=3,
-            bid_price=show_short_bid,
-            ask_price=show_short_ask,
-            mid_price=show_short_mid,
-            bid_size=show_short_bid_size,
-            ask_size=show_short_ask_size,
-            position_type='Short'
-        )
-
-        # Update layout for better aesthetics
-        fig.update_layout(
-            height=1200,  # Adjusted height to accommodate 4 subplots
-            hovermode="x unified",  # Unified hover to show all hoverinfos at the same x
-            legend=dict(
-                orientation="h",
-                yanchor="bottom",
-                y=-0.15,
-                xanchor="right",
-                x=1
-            ),
-            title_text=f"Price and Size Evolution for {selected_symbol}"
-        )
-
-        # Update y-axes titles
-        fig.update_yaxes(title_text="Price", row=1, col=1)
-        fig.update_yaxes(title_text="Size", row=2, col=1)
-        fig.update_yaxes(title_text="Price", row=3, col=1)
-        fig.update_yaxes(title_text="Size", row=4, col=1)
-
-        # Update x-axis title
-        fig.update_xaxes(title_text="Timestamp", row=4, col=1)
-
-        # Apply rangebreaks to hide weekends
-        fig.update_xaxes(
-            rangebreaks=[
-                dict(bounds=["sat", "mon"])  # Hide weekends
+            combined.loc[valid_ba & combined["market_price"].isna(), "market_price"] = computed_mid[
+                valid_ba & combined["market_price"].isna()
             ]
+    return combined.sort_values("timestamp")
+
+
+def compute_spread_timeseries(
+    quotes_df: pd.DataFrame,
+    group: StrategyGroup,
+    resample_rule: str,
+    market_hours_only: bool,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Resample leg quotes into a clean per-leg table and a spread-level
+    Net Mark / Dollar P&L / P&L % time series.
+    """
+    if quotes_df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    work = quotes_df.copy()
+    work["ts_et"] = work["timestamp"].dt.tz_convert("America/New_York")
+    if market_hours_only:
+        t = work["ts_et"].dt.time
+        work = work[(t >= time(9, 30)) & (t <= time(16, 0))]
+    if work.empty:
+        return pd.DataFrame(), pd.DataFrame()
+
+    work["ts_plot"] = work["ts_et"].dt.tz_localize(None)
+
+    leg_frames = []
+    for leg in group.legs:
+        sub = work[work["streamer_symbol"] == leg.streamer_symbol]
+        if sub.empty:
+            continue
+        agg = (
+            sub.set_index("ts_plot")[["market_price", "bid_price", "ask_price"]]
+            .resample(resample_rule)
+            .mean()
+            .dropna(subset=["market_price"])
+            .reset_index()
+        )
+        agg["streamer_symbol"] = leg.streamer_symbol
+        agg["leg_label"] = (
+            f"{'Long' if leg.quantity > 0 else 'Short'} {leg.strike:g}{leg.option_type} ({leg.quantity:g})"
+        )
+        agg["leg_qty"] = leg.quantity
+        agg["bid_ask_width"] = agg["ask_price"] - agg["bid_price"]
+        leg_frames.append(agg)
+
+    if not leg_frames:
+        return pd.DataFrame(), pd.DataFrame()
+
+    legs_ts = pd.concat(leg_frames, ignore_index=True)
+
+    # Pivot mid prices across legs by timestamp so spread mark is computed only when all legs exist
+    pivoted = legs_ts.pivot_table(
+        index="ts_plot", columns="streamer_symbol", values="market_price", aggfunc="mean"
+    )
+    expected_syms = [leg.streamer_symbol for leg in group.legs]
+    if not all(sym in pivoted.columns for sym in expected_syms):
+        return pd.DataFrame(), legs_ts
+
+    pivoted = pivoted[expected_syms].dropna()
+    if pivoted.empty:
+        return pd.DataFrame(), legs_ts
+
+    metrics = compute_strategy_metrics(group)
+    contracts = group.contracts if group.contracts > 0 else 1.0
+    mult = group.legs[0].multiplier if group.legs else 100.0
+
+    spread_mark = sum(pivoted[leg.streamer_symbol] * leg.quantity for leg in group.legs) / contracts
+    spread_ts = pd.DataFrame({"timestamp": pivoted.index, "spread_mark": spread_mark.values})
+    spread_ts["spread_open"] = metrics.unit_open
+    spread_ts["pl_dollars"] = (spread_ts["spread_mark"] - metrics.unit_open) * contracts * mult
+
+    if metrics.group.strategy_type in ("Call Credit", "Put Credit") and group.width is not None and not metrics.cost_anomaly:
+        risk_dollars = (group.width - (-metrics.unit_open)) * contracts * mult
+    else:
+        risk_dollars = abs(metrics.total_open_dollars)
+
+    if risk_dollars > 1e-6 and not metrics.cost_anomaly:
+        spread_ts["pl_pct"] = (spread_ts["pl_dollars"] / risk_dollars) * 100
+    else:
+        spread_ts["pl_pct"] = pd.NA
+
+    return spread_ts, legs_ts
+
+
+def main() -> None:
+    st.title("Tastytrade Spread Dashboard")
+
+    watchlist_df = load_watchlist(WATCHLIST_PATH)
+    groups, group_dates, active_group_ids = build_strategy_catalog(DATA_DIR, watchlist_df)
+
+    if not groups:
+        st.error(f"No option quote CSV files found in `{DATA_DIR}/`.")
+        return
+
+    group_by_id: Dict[str, StrategyGroup] = {g.group_id: g for g in groups}
+
+    # Sidebar filters
+    st.sidebar.header("Strategy Selection")
+    show_active_only = st.sidebar.checkbox(
+        "Show Active Watchlist Only",
+        value=bool(active_group_ids),
+    )
+
+    candidate_groups = [
+        g for g in groups if (not show_active_only or g.group_id in active_group_ids)
+    ]
+    if not candidate_groups:
+        st.sidebar.warning("No recorded quotes match your current watchlist yet; showing all historical spreads.")
+        candidate_groups = groups
+
+    underlyings = sorted({g.underlying for g in candidate_groups})
+    selected_underlying = st.sidebar.selectbox("Underlying", ["All"] + underlyings)
+    if selected_underlying != "All":
+        filtered_groups = [g for g in candidate_groups if g.underlying == selected_underlying]
+    else:
+        filtered_groups = candidate_groups
+
+    def _format_option(gid: str) -> str:
+        g = group_by_id[gid]
+        star = "* " if gid in active_group_ids else ""
+        return f"{star}{gid} ({g.strategy_type})"
+
+    selected_gid = st.sidebar.selectbox(
+        "Spread / Strategy",
+        [g.group_id for g in filtered_groups],
+        format_func=_format_option,
+    )
+    selected_group = group_by_id[selected_gid]
+
+    # Date range & interval
+    st.sidebar.header("Timeframe & Resampling")
+    min_avail, max_avail = group_dates.get(
+        selected_gid, (datetime.now().date() - timedelta(days=30), datetime.now().date())
+    )
+    range_mode = st.sidebar.radio("Date Range", ["All Available", "Custom"], horizontal=True)
+    if range_mode == "All Available" or min_avail == max_avail:
+        start_date, end_date = min_avail, max_avail
+    else:
+        start_date = st.sidebar.date_input("Start Date", value=min_avail, min_value=min_avail, max_value=max_avail)
+        end_date = st.sidebar.date_input("End Date", value=max_avail, min_value=min_avail, max_value=max_avail)
+
+    resample_mapping = {
+        "1 Minute": "1min",
+        "5 Minutes": "5min",
+        "15 Minutes": "15min",
+        "30 Minutes": "30min",
+        "1 Hour": "1h",
+        "Daily": "1D",
+    }
+    interval_label = st.sidebar.selectbox("Interval", list(resample_mapping.keys()), index=2)
+    resample_rule = resample_mapping[interval_label]
+    market_hours_only = st.sidebar.checkbox("US Market Hours Only (09:30–16:00 ET)", value=True)
+    metric_mode = st.sidebar.radio(
+        "Primary Chart Metric",
+        ["Spread Price ($/sh)", "Total P&L ($)", "Return on Risk (%)"],
+    )
+    show_bid_ask_band = st.sidebar.checkbox("Show Leg Bid/Ask Band", value=False)
+
+    tab_spread, tab_overview = st.tabs(["Spread Analysis", "Recorded Strategies Overview"])
+
+    with tab_spread:
+        if start_date > end_date:
+            st.error("Start Date must be on or before End Date.")
+            return
+
+        symbols_tuple = tuple(leg.streamer_symbol for leg in selected_group.legs)
+        quotes_df = load_quotes_for_symbols(DATA_DIR, symbols_tuple, start_date, end_date)
+        spread_ts, legs_ts = compute_spread_timeseries(
+            quotes_df, selected_group, resample_rule, market_hours_only
         )
 
-        # Display the Plotly figure in Streamlit
-        st.plotly_chart(fig, use_container_width=True)
+        if spread_ts.empty:
+            st.warning(
+                "No synchronized quotes found for all legs of this spread in the selected range. "
+                "Try widening the date range or unchecking 'US Market Hours Only'."
+            )
+            return
 
-        # Plot Strategy MTM Chart
-        st.header(f"Strategy MTM for {selected_symbol}")
+        base_metrics = compute_strategy_metrics(selected_group)
+        latest = spread_ts.iloc[-1]
+        latest_mark = float(latest["spread_mark"])
+        latest_pl = float(latest["pl_dollars"])
+        latest_pct = latest["pl_pct"]
+        hi_mark = float(spread_ts["spread_mark"].max())
+        lo_mark = float(spread_ts["spread_mark"].min())
 
-        if show_strategy_mtm and not strategy_mtm_df.empty:
-            # Ensure 'net_value' is numeric
-            strategy_mtm_df['net_value'] = pd.to_numeric(strategy_mtm_df['net_value'], errors='coerce')
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric(
+            "Strategy",
+            selected_group.strategy_type,
+            f"Width: ${selected_group.width:g}" if selected_group.width else "Single / Diag",
+        )
+        c2.metric(
+            "Cost Basis (Open)",
+            f"${base_metrics.unit_open:.2f}",
+            f"Total: ${base_metrics.total_open_dollars:,.2f}",
+        )
+        c3.metric(
+            "Latest Spread Mark",
+            f"${latest_mark:.2f}",
+            f"Qty: {selected_group.contracts:g}",
+        )
+        c4.metric(
+            "Latest P&L",
+            f"${latest_pl:+,.2f}",
+            f"{float(latest_pct):+.1f}%" if pd.notna(latest_pct) else "Rolled/Anom.",
+        )
+        c5.metric(
+            "Range (Low / High)",
+            f"${lo_mark:.2f} – ${hi_mark:.2f}",
+            f"{start_date} → {end_date}",
+        )
 
-            # Drop rows with NaN 'net_value'
-            strategy_mtm_df = strategy_mtm_df.dropna(subset=['net_value'])
-
-            # Sort by timestamp
-            if 'timestamp' in strategy_mtm_df.columns:
-                if not pd.api.types.is_datetime64_any_dtype(strategy_mtm_df['timestamp']):
-                    strategy_mtm_df['timestamp'] = pd.to_datetime(strategy_mtm_df['timestamp'], errors='coerce')
-            else:
-                st.error("Column 'timestamp' not found in Strategy MTM data.")
-                strategy_mtm_df['timestamp'] = pd.NaT
-
-            # Drop rows with invalid timestamps
-            strategy_mtm_df = strategy_mtm_df.dropna(subset=['timestamp'])
-
-            strategy_mtm_df = strategy_mtm_df.sort_values('timestamp')
-
-            # Resample Strategy MTM data
-            if 'timestamp' in strategy_mtm_df.columns:
-                strategy_mtm_df = strategy_mtm_df.set_index('timestamp')
-                try:
-                    strategy_mtm_agg = strategy_mtm_df.resample(resample_rule).agg({'net_value': 'mean'}).reset_index()
-                except Exception as e:
-                    st.error(f"Error during resampling Strategy MTM data: {e}")
-                    strategy_mtm_agg = pd.DataFrame()
-            else:
-                strategy_mtm_agg = pd.DataFrame()
-
-            # No filtering for 0.00 and NaN values as per user request
-
-            # Plot Strategy MTM
-            if not strategy_mtm_agg.empty:
-                fig_mtm = go.Figure()
-
-                min_value = strategy_mtm_agg['net_value'].min()
-                max_value = strategy_mtm_agg['net_value'].max()
-
-                # Plot Strategy MTM Net Price
-                fig_mtm.add_trace(go.Scatter(
-                    x=strategy_mtm_agg['timestamp'],
-                    y=strategy_mtm_agg['net_value'],
-                    mode='lines',
-                    name='Strategy MTM Net Price',
-                    line=dict(color='darkgreen'),
-                    showlegend=True
-                ))
-
-                # Add min value annotation
-                min_idx = strategy_mtm_agg['net_value'].idxmin()
-                if pd.notna(min_idx):
-                    fig_mtm.add_annotation(
-                        x=strategy_mtm_agg.loc[min_idx, 'timestamp'],
-                        y=strategy_mtm_agg.loc[min_idx, 'net_value'],
-                        text=f'Min: {strategy_mtm_agg.loc[min_idx, "net_value"]:.2f}',
-                        showarrow=True,
-                        arrowhead=1,
-                        yshift=10
-                    )
-
-                # Add max value annotation
-                max_idx = strategy_mtm_agg['net_value'].idxmax()
-                if pd.notna(max_idx):
-                    fig_mtm.add_annotation(
-                        x=strategy_mtm_agg.loc[max_idx, 'timestamp'],
-                        y=strategy_mtm_agg.loc[max_idx, 'net_value'],
-                        text=f'Max: {strategy_mtm_agg.loc[max_idx, "net_value"]:.2f}',
-                        showarrow=True,
-                        arrowhead=1,
-                        yshift=-10
-                    )
-
-                # Plot Acquisition Price Line if enabled and available
-                if show_acquisition_price and net_acquisition_price is not None:
-                    fig_mtm.add_trace(go.Scatter(
-                        x=[strategy_mtm_agg['timestamp'].min(), strategy_mtm_agg['timestamp'].max()],
-                        y=[net_acquisition_price, net_acquisition_price],
-                        mode='lines',
-                        name='Acquisition Price',
-                        line=dict(color='orange', dash='dash'),
-                        showlegend=True
-                    ))
-
-                # Update layout for better aesthetics
-                fig_mtm.update_layout(
-                    height=400,
-                    hovermode="x unified",  # Unified hover to show all hoverinfos at the same x
-                    legend=dict(
-                        orientation="h",
-                        yanchor="bottom",
-                        y=1.02,
-                        xanchor="right",
-                        x=1
-                    ),
-                    xaxis_title="Timestamp",
-                    yaxis_title="Net Value"
-                )
-
-                # Apply rangebreaks to hide weekends
-                fig_mtm.update_xaxes(
-                    rangebreaks=[
-                        dict(bounds=["sat", "mon"])  # Hide weekends
-                    ]
-                )
-
-                # Display the Plotly figure in Streamlit
-                st.plotly_chart(fig_mtm, use_container_width=True)
-            else:
-                st.warning("No data available after resampling Strategy MTM.")
+        # Chart 1: Primary Spread Value / P&L Chart
+        fig_spread = go.Figure()
+        if metric_mode == "Spread Price ($/sh)":
+            y_vals = spread_ts["spread_mark"]
+            y_title = "Spread Price ($/share)"
+            ref_val = base_metrics.unit_open
+            ref_label = f"Cost Basis (${ref_val:.2f})"
+            line_color = "#1f77b4"
+        elif metric_mode == "Total P&L ($)":
+            y_vals = spread_ts["pl_dollars"]
+            y_title = "Total P&L ($)"
+            ref_val = 0.0
+            ref_label = "Breakeven ($0)"
+            line_color = "#2ca02c" if latest_pl >= 0 else "#d62728"
         else:
-            st.info("Strategy MTM Net Price is hidden or no data available.")
+            y_vals = spread_ts["pl_pct"]
+            y_title = "Return on Risk (%)"
+            ref_val = 0.0
+            ref_label = "Breakeven (0%)"
+            line_color = "#2ca02c" if latest_pl >= 0 else "#d62728"
 
-        # Display Aggregated Data for Verification
-        if show_data_tables:
-            st.header("Data Tables for Verification")
+        fig_spread.add_trace(
+            go.Scatter(
+                x=spread_ts["timestamp"],
+                y=y_vals,
+                mode="lines",
+                name=selected_group.group_id,
+                line=dict(color=line_color, width=2.5),
+            )
+        )
+        fig_spread.add_hline(
+            y=ref_val,
+            line_dash="dash",
+            line_color="orange",
+            annotation_text=ref_label,
+            annotation_position="top left",
+        )
+        if (
+            metric_mode == "Spread Price ($/sh)"
+            and selected_group.width is not None
+            and selected_group.strategy_type in ("Call Debit", "Put Debit")
+        ):
+            fig_spread.add_hline(
+                y=selected_group.width,
+                line_dash="dot",
+                line_color="green",
+                annotation_text=f"Max Value (${selected_group.width:g})",
+                annotation_position="bottom left",
+            )
 
-            if not quotes_df.empty:
-                st.subheader("Quotes DataFrame")
-                # Merge 'open_price' from watchlist into quotes_df if applicable
-                if 'streamer_symbol' in quotes_df.columns and 'open_price' in acquisition_prices.columns:
-                    merged_quotes = quotes_df.merge(acquisition_prices[['streamer_symbol', 'open_price']],
-                                                   on='streamer_symbol', how='left')
-                    st.dataframe(merged_quotes)
-                else:
-                    st.warning("Required columns for merging 'open_price' not found.")
-                    st.dataframe(quotes_df)
+        fig_spread.update_layout(
+            title=f"{selected_group.group_id} — {metric_mode}",
+            height=420,
+            hovermode="x unified",
+            xaxis_title="Time (ET)",
+            yaxis_title=y_title,
+            margin=dict(l=20, r=20, t=50, b=20),
+        )
+        fig_spread.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+        st.plotly_chart(fig_spread, width="stretch")
 
-            if not strategy_mtm_df.empty:
-                st.subheader("Strategy MTM DataFrame")
-                st.dataframe(strategy_mtm_df)
+        # Chart 2: Individual Option Legs
+        fig_legs = go.Figure()
+        palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd"]
+        for idx, leg in enumerate(selected_group.legs):
+            sub = legs_ts[legs_ts["streamer_symbol"] == leg.streamer_symbol]
+            if sub.empty:
+                continue
+            color = palette[idx % len(palette)]
+            label = sub["leg_label"].iloc[0]
+            fig_legs.add_trace(
+                go.Scatter(
+                    x=sub["ts_plot"],
+                    y=sub["market_price"],
+                    mode="lines",
+                    name=f"{label} Mid",
+                    line=dict(color=color, width=2),
+                )
+            )
+            if show_bid_ask_band:
+                fig_legs.add_trace(
+                    go.Scatter(
+                        x=sub["ts_plot"],
+                        y=sub["ask_price"],
+                        mode="lines",
+                        line=dict(width=0),
+                        showlegend=False,
+                        hoverinfo="skip",
+                    )
+                )
+                fig_legs.add_trace(
+                    go.Scatter(
+                        x=sub["ts_plot"],
+                        y=sub["bid_price"],
+                        mode="lines",
+                        fill="tonexty",
+                        line=dict(width=0),
+                        name=f"{label} Bid-Ask",
+                        opacity=0.2,
+                    )
+                )
 
-            # Display aggregated data if available
-            if 'long_positions' in locals() and not long_positions.empty:
-                st.subheader("Long Positions DataFrame")
-                st.dataframe(long_positions)
+        fig_legs.update_layout(
+            title=f"{selected_group.group_id} — Individual Leg Mid Prices",
+            height=340,
+            hovermode="x unified",
+            xaxis_title="Time (ET)",
+            yaxis_title="Option Price ($/share)",
+            margin=dict(l=20, r=20, t=50, b=20),
+        )
+        fig_legs.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+        st.plotly_chart(fig_legs, width="stretch")
 
-            if 'short_positions' in locals() and not short_positions.empty:
-                st.subheader("Short Positions DataFrame")
-                st.dataframe(short_positions)
+        with st.expander("Liquidity (Bid-Ask Width) & Data Tables"):
+            fig_liq = go.Figure()
+            for idx, leg in enumerate(selected_group.legs):
+                sub = legs_ts[legs_ts["streamer_symbol"] == leg.streamer_symbol]
+                if sub.empty:
+                    continue
+                fig_liq.add_trace(
+                    go.Scatter(
+                        x=sub["ts_plot"],
+                        y=sub["bid_ask_width"],
+                        mode="lines",
+                        name=sub["leg_label"].iloc[0],
+                    )
+                )
+            fig_liq.update_layout(
+                title="Bid-Ask Spread Width ($)",
+                height=260,
+                hovermode="x unified",
+                margin=dict(l=20, r=20, t=40, b=20),
+            )
+            st.plotly_chart(fig_liq, width="stretch")
+            st.subheader("Resampled Spread Series")
+            st.dataframe(spread_ts, width="stretch")
+            st.subheader("Raw Recorded Quotes")
+            st.dataframe(quotes_df, width="stretch")
 
-            if 'strategy_mtm_agg' in locals() and not strategy_mtm_agg.empty:
-                st.subheader("Strategy MTM Aggregated Data")
-                st.dataframe(strategy_mtm_agg)
+    with tab_overview:
+        overview_rows = []
+        for g in candidate_groups:
+            m = compute_strategy_metrics(g)
+            d0, d1 = group_dates.get(g.group_id, (None, None))
+            overview_rows.append(
+                {
+                    "Active": "Yes" if g.group_id in active_group_ids else "No",
+                    "Strategy": g.group_id,
+                    "Type": g.strategy_type,
+                    "Qty": g.contracts,
+                    "Width": g.width,
+                    "Open ($/sh)": round(m.unit_open, 2),
+                    "Total Cost ($)": round(m.total_open_dollars, 2),
+                    "First Seen": d0,
+                    "Last Seen": d1,
+                }
+            )
+        st.dataframe(pd.DataFrame(overview_rows), width="stretch", hide_index=True)
+
+
+if __name__ == "__main__":
+    main()

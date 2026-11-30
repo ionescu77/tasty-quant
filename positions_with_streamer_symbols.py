@@ -2,15 +2,12 @@ import argparse
 import asyncio
 import csv
 import os
-from collections import defaultdict
 from rich.console import Console
 from rich.table import Table
 from tastytrade.instruments import InstrumentType, Option
 
-from utils import (
-    RenewableSession,
-    gather,
-)
+from strategies import build_groups_from_positions
+from utils import RenewableSession, gather
 
 """
     - connect to TastyTrade
@@ -18,34 +15,6 @@ from utils import (
     - Retrieve data with Streamer Symbols
     - Write positions to csv file
 """
-
-
-def _format_strike(strike) -> str:
-    val = float(strike)
-    return f"{val:g}"
-
-
-def compute_spread_groups(positions, options_dict: dict[str, Option]) -> dict[str, str]:
-    """
-    Group equity option positions into human-readable strategy names by
-    (underlying_symbol, expiration_date, option_type), e.g. 'EOSE 260116 C 4.5/7.5'.
-    """
-    buckets: dict[tuple, list[tuple[str, Option]]] = defaultdict(list)
-    for pos in positions:
-        if pos.instrument_type == InstrumentType.EQUITY_OPTION:
-            opt = options_dict.get(pos.symbol)
-            if opt:
-                key = (opt.underlying_symbol, opt.expiration_date, opt.option_type.value)
-                buckets[key].append((pos.symbol, opt))
-
-    group_map: dict[str, str] = {}
-    for (underlying, exp, opt_type), items in buckets.items():
-        strikes = sorted({_format_strike(opt.strike_price): opt.strike_price for _, opt in items}.items(), key=lambda x: x[1])
-        strike_label = "/".join(s for s, _ in strikes)
-        label = f"{underlying} {exp.strftime('%y%m%d')}{opt_type} {strike_label}"
-        for sym, _ in items:
-            group_map[sym] = label
-    return group_map
 
 
 async def main(
@@ -66,19 +35,6 @@ async def main(
             console.print(acc_table)
             return
 
-        table = Table(
-            header_style="bold",
-            title_style="bold",
-            title="Positions with Streamer Symbols",
-        )
-        table.add_column("#", justify="left")
-        table.add_column("Group", justify="left")
-        table.add_column("Symbol", justify="left")
-        table.add_column("Streamer Symbol", justify="left")
-        table.add_column("Qty", justify="right")
-        table.add_column("Position Type", justify="center")
-        table.add_column("Cost", justify="right")
-
         account = sesh.get_account(account_number)
         positions = await account.get_positions(sesh, include_marks=True)
         positions.sort(key=lambda pos: pos.symbol)
@@ -92,42 +48,84 @@ async def main(
             else ()
         )
         options_dict = {o.symbol: o for o in options}
-        spread_groups = compute_spread_groups(positions, options_dict)
 
-        csv_data = [] if export_csv else None
+        table = Table(
+            header_style="bold",
+            title_style="bold",
+            title=f"Positions with Streamer Symbols ({account.account_number})",
+        )
+        table.add_column("#", justify="left")
+        table.add_column("Group", justify="left")
+        if group_by == "spread":
+            table.add_column("Strategy", justify="left")
+        table.add_column("Symbol", justify="left")
+        table.add_column("Streamer Symbol", justify="left")
+        table.add_column("Qty", justify="right")
+        table.add_column("Position Type", justify="center")
+        table.add_column("Cost", justify="right")
 
-        for i, pos in enumerate(positions):
-            streamer_symbol = "N/A"
-            if pos.instrument_type == InstrumentType.EQUITY_OPTION:
-                option = options_dict.get(pos.symbol)
-                if option:
-                    streamer_symbol = option.streamer_symbol
+        csv_data: list[list[str]] = []
 
-            open_price = pos.average_open_price
-            position_type = "Long" if pos.quantity_direction == "Long" else "Short"
-            adjusted_quantity = (
-                pos.quantity if pos.quantity_direction == "Long" else -pos.quantity
-            )
+        if group_by == "spread":
+            groups = build_groups_from_positions(positions, options_dict)
+            row_idx = 0
+            for grp in groups:
+                for leg in grp.legs:
+                    row_idx += 1
+                    pos_type = "Long" if leg.quantity > 0 else "Short"
+                    table.add_row(
+                        str(row_idx),
+                        grp.group_id,
+                        grp.strategy_type,
+                        leg.occ_symbol or leg.streamer_symbol,
+                        leg.streamer_symbol,
+                        f"{leg.quantity:g}",
+                        pos_type,
+                        f"{leg.open_price:.2f}",
+                    )
+                    if export_csv:
+                        csv_data.append(
+                            [
+                                grp.group_id,
+                                leg.streamer_symbol,
+                                f"{leg.quantity:g}",
+                                f"{leg.open_price:.4f}".rstrip("0").rstrip("."),
+                            ]
+                        )
+        else:
+            for i, pos in enumerate(positions):
+                streamer_symbol = "N/A"
+                if pos.instrument_type == InstrumentType.EQUITY_OPTION:
+                    option = options_dict.get(pos.symbol)
+                    if option:
+                        streamer_symbol = option.streamer_symbol
 
-            if group_by == "spread" and pos.symbol in spread_groups:
-                group_name = spread_groups[pos.symbol]
-            else:
+                open_price = pos.average_open_price
+                position_type = "Long" if pos.quantity_direction == "Long" else "Short"
+                adjusted_quantity = (
+                    pos.quantity if pos.quantity_direction == "Long" else -pos.quantity
+                )
                 group_name = pos.underlying_symbol or pos.symbol.split()[0]
 
-            table.add_row(
-                str(i + 1),
-                group_name,
-                pos.symbol,
-                streamer_symbol,
-                f"{adjusted_quantity:g}",
-                position_type,
-                f"{open_price:.2f}",
-            )
-
-            if export_csv and streamer_symbol != "N/A":
-                csv_data.append(
-                    [group_name, streamer_symbol, f"{adjusted_quantity:g}", f"{open_price:.4f}".rstrip("0").rstrip(".")]
+                table.add_row(
+                    str(i + 1),
+                    group_name,
+                    pos.symbol,
+                    streamer_symbol,
+                    f"{adjusted_quantity:g}",
+                    position_type,
+                    f"{open_price:.2f}",
                 )
+
+                if export_csv and streamer_symbol != "N/A":
+                    csv_data.append(
+                        [
+                            group_name,
+                            streamer_symbol,
+                            f"{adjusted_quantity:g}",
+                            f"{open_price:.4f}".rstrip("0").rstrip("."),
+                        ]
+                    )
 
         if export_csv:
             csv_path = os.path.join("data", "positions-watchlist.csv")
@@ -158,7 +156,7 @@ if __name__ == "__main__":
         "--group-by",
         choices=["underlying", "spread"],
         default="underlying",
-        help="How to assign group_name (default: underlying; use 'spread' to group by expiration/type/strikes).",
+        help="How to assign group_name (default: underlying; use 'spread' to pair debit/credit spreads).",
     )
     parser.add_argument(
         "--account",

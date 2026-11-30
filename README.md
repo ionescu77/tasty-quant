@@ -83,8 +83,9 @@ A flicker-free terminal dashboard (built with `rich.live.Live`) that streams rea
   # Both strategy summary and leg details
   python spread-watch-commander.py --strategies --details
 
-  # Custom watchlist CSV
+  # Custom watchlist CSV (or keep raw CSV group_name with --no-auto-pair)
   python spread-watch-commander.py --file data/sample-watchlist.csv.txt --strategies --details
+  python spread-watch-commander.py --no-auto-pair --strategies
   ```
 
 - **Directly from your live Tastytrade account (auto-grouped by spread, no CSV needed):**
@@ -104,8 +105,11 @@ Background quote logger configured via [tasty-quote-streamer.yaml](tasty-quote-s
 - `data/positions-quotes-YYYYMMDD.csv`
 
 ```bash
-# Start manually (or use start_script.sh / generate_crontab.py)
+# Start using data/positions-watchlist.csv (or use start_script.sh / generate_crontab.py)
 python tasty-quote-streamer.py
+
+# Or stream directly from your live Tastytrade account (paired by spread)
+python tasty-quote-streamer.py --live --account 5WX01234
 
 # Graceful stop using PID file (tmp/tasty-quote-streamer.pid)
 python shutdown_script.py
@@ -115,7 +119,7 @@ python shutdown_script.py
 
 ### 4. `tasty-dashboard.py`
 
-Streamlit + Plotly dashboard for exploring recorded quote and MTM CSVs in `data/`.
+Streamlit + Plotly dashboard for exploring recorded quote CSVs in `data/`. Automatically pairs historical and live option legs into separate debit/credit spreads, displays KPI metrics, **Spread Price / Total P&L ($) / Return on Risk (%)** charts, individual leg mid prices (with optional Bid–Ask bands), and an overview table of all recorded spreads.
 
 ```bash
 streamlit run tasty-dashboard.py
@@ -123,8 +127,9 @@ streamlit run tasty-dashboard.py
 
 ---
 
-### 5. Other CLI Helpers
+### 5. Tests & Other CLI Helpers
 
+- `python -m unittest discover -s tests -v`: Run unit tests for spread pairing and P&L calculations (`strategies.py`).
 - `tt`: Official `tastytrade-cli` command installed in the virtualenv (e.g., `tt pf balance`, `tt option chain SPY`, `tt --help`).
 - `display_strategies.py` / `display_positions.py`: Focused Rich terminal views reading `data/positions-watchlist.csv`.
 - `spread-watch.py`: Minimal 60-second console quote printer reading `data/positions-watchlist.csv`.
@@ -149,6 +154,8 @@ pip install -r tasty-dashboard.req
 ---
 
 ## To-Do
-- [ ] Improve debit spread grouping for multi-spread same-expiration positions and show DTE / max profit %
-- [ ] Upgrade `tasty-dashboard.py` charts for cleaner spread-level visualization and `pandas` 3 / Streamlit compatibility
-- [ ] Support auto-refreshing active positions and daily file rollover in `tasty-quote-streamer.py`
+- [x] Improve debit spread grouping for multi-spread same-expiration positions and show DTE / max profit % (`strategies.py`)
+- [x] Upgrade `tasty-dashboard.py` charts for cleaner spread-level visualization and `pandas` 3 / Streamlit compatibility
+- [x] Support daily file rollover and spread-paired CSV recording in `tasty-quote-streamer.py`
+- [ ] Upgrade `spread-watch-commander.py` to a scrollable `textual` TUI (with strategy selection + leg drill-down)
+- [ ] Auto-refresh active portfolio positions periodically during multi-day `tasty-quote-streamer.py --live` runs
