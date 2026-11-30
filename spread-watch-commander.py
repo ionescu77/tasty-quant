@@ -1,223 +1,333 @@
+import argparse
 import asyncio
-from decimal import Decimal
-import pandas as pd
-from typing import Dict  # Added import for typing
-from tastytrade import Session, DXLinkStreamer
-from tastytrade.dxfeed import Quote
-import os
-import argparse  # Import argparse for argument parsing
-from rich.console import Console
-from rich.table import Table
-from rich.panel import Panel
-from rich.text import Text
-from rich import box
 from datetime import datetime
+from decimal import Decimal
+from typing import Dict
 
-from utils import RenewableSession
+import pandas as pd
+from rich import box
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+from tastytrade import DXLinkStreamer
+from tastytrade.dxfeed import Quote
+from tastytrade.instruments import InstrumentType, Option
 
-# Initialize Rich console
+from positions_with_streamer_symbols import compute_spread_groups
+from utils import RenewableSession, gather
+
 console = Console()
-
-# Path to the CSV positions data file
 DATA_FILE = "data/positions-watchlist.csv"
 
-async def process_quotes(streamer: DXLinkStreamer, prices: dict[str, Decimal], update_event):
-    """Listen to live quotes and update current prices."""
+
+async def process_quotes(
+    streamer: DXLinkStreamer,
+    prices: dict[str, Decimal],
+    update_event: asyncio.Event,
+) -> None:
+    """Listen to live quotes and update current mid prices."""
     async for quote in streamer.listen(Quote):
         if quote and quote.bid_price is not None and quote.ask_price is not None:
-            market_price = (quote.bid_price + quote.ask_price) / 2
-            prices[quote.event_symbol] = market_price
-        update_event.set()  # Notify an update has occurred
+            prices[quote.event_symbol] = (quote.bid_price + quote.ask_price) / 2
+            update_event.set()
+
 
 def calculate_strategy_metrics(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Calculate net value, initial net, P&L amount, P&L percentage, and net open price for each strategy group.
-
-    Args:
-        df (pd.DataFrame): DataFrame containing position data with 'group_name',
-                           'quantity', 'market_price', and 'open_price'.
-
-    Returns:
-        pd.DataFrame: DataFrame with calculated metrics per 'group_name'.
+    Calculate current net value, net open price, P&L amount, and P&L percentage
+    for each strategy group.
     """
-    # Calculate current net value: sum of (market_price * quantity) per group
-    df['net_value'] = df['market_price'] * df['quantity']
-    current_net = df.groupby('group_name')['net_value'].sum().reset_index(name='current_net')
+    work = df.copy()
+    work["has_quote"] = work["market_price"].notna()
+    work["effective_price"] = work["market_price"].fillna(0.0)
+    work["net_value"] = work["effective_price"] * work["quantity"]
+    work["initial_net"] = work["open_price"] * work["quantity"]
 
-    # Calculate initial net value: sum of (open_price * quantity) per group
-    df['initial_net'] = df['open_price'] * df['quantity']
-    initial_net = df.groupby('group_name')['initial_net'].sum().reset_index(name='initial_net')
-
-    # Merge current net and initial net into a single DataFrame
-    metrics = pd.merge(current_net, initial_net, on='group_name')
-
-    # Calculate P&L Amount: current_net - initial_net
-    metrics['pl_amount'] = metrics['current_net'] - metrics['initial_net']
-
-    # Calculate P&L Percentage: (pl_amount / |initial_net|) * 100
-    # use lambda to handle ZeroDivisionError
-    metrics['pl_percentage'] = metrics.apply(
-        lambda row: (row['pl_amount'] / abs(row['initial_net'])) * 100 if row['initial_net'] != 0 else 0,
-        axis=1
+    grouped = (
+        work.groupby("group_name", sort=True)
+        .agg(
+            current_net=("net_value", "sum"),
+            net_open_price=("initial_net", "sum"),
+            all_quoted=("has_quote", "all"),
+        )
+        .reset_index()
     )
+    grouped["pl_amount"] = grouped["current_net"] - grouped["net_open_price"]
+    grouped["pl_percentage"] = grouped.apply(
+        lambda row: (row["pl_amount"] / abs(row["net_open_price"])) * 100
+        if row["net_open_price"] != 0
+        else 0.0,
+        axis=1,
+    )
+    return grouped
 
-    # Calculate Net Open Price
-    metrics['net_open_price'] = metrics['initial_net']
 
-    return metrics
+async def load_live_positions_df(session: RenewableSession) -> pd.DataFrame:
+    """Fetch open equity option positions directly from Tastytrade and group by spread."""
+    account = session.get_account()
+    positions = await account.get_positions(session, include_marks=True)
+    positions.sort(key=lambda pos: pos.symbol)
 
-async def async_main(df, prices: Dict[str, Decimal], session, show_strategies: bool, show_details: bool):
-    """Main asynchronous loop to update and display market data."""
-    previous_prices = {symbol: 0 for symbol in df['streamer_symbol']}
-    previous_metrics = {}
-    symbol_list = df['streamer_symbol'].tolist()
+    options_symbols = [
+        p.symbol for p in positions if p.instrument_type == InstrumentType.EQUITY_OPTION
+    ]
+    options = (
+        await gather(*[Option.get(session, s) for s in options_symbols])
+        if options_symbols
+        else ()
+    )
+    options_dict = {o.symbol: o for o in options}
+    spread_groups = compute_spread_groups(positions, options_dict)
 
-    update_event = asyncio.Event()
-    last_update_time = datetime.now()
+    rows = []
+    for pos in positions:
+        if pos.instrument_type != InstrumentType.EQUITY_OPTION:
+            continue
+        opt = options_dict.get(pos.symbol)
+        if not opt:
+            continue
+        qty = float(pos.quantity if pos.quantity_direction == "Long" else -pos.quantity)
+        rows.append(
+            {
+                "group_name": spread_groups.get(pos.symbol, pos.underlying_symbol),
+                "streamer_symbol": opt.streamer_symbol,
+                "quantity": qty,
+                "open_price": float(pos.average_open_price),
+            }
+        )
+    return pd.DataFrame(rows)
 
-    async with DXLinkStreamer(session) as streamer:
-        await streamer.subscribe(Quote, symbol_list)
-        asyncio.create_task(process_quotes(streamer, prices, update_event))
 
-        while True:
-            # Wait for the update event to be set
-            await update_event.wait()
-            update_event.clear()
+def build_dashboard(
+    df: pd.DataFrame,
+    previous_prices: dict[str, float | None],
+    source_label: str,
+    last_update_time: datetime | None,
+    show_strategies: bool,
+    show_details: bool,
+) -> Group:
+    """Build the Rich renderable group for the live terminal dashboard."""
+    renderables = []
 
-            # Record the last update time
-            last_update_time = datetime.now()
+    header_rule = Table.grid(expand=True)
+    header_rule.add_row(Text("Portfolio Strategy Monitor", style="bold underline", justify="center"))
+    renderables.append(header_rule)
+    renderables.append(Text(f"Data Source: {source_label}", style="bold yellow"))
 
-            # Update market prices
-            for symbol in prices:
-                current_price = float(prices[symbol])
-                df.loc[df['streamer_symbol'] == symbol, 'market_price'] = current_price
+    strategy_metrics = calculate_strategy_metrics(df)
 
-            # Calculate strategy metrics including P&L
-            strategy_metrics = calculate_strategy_metrics(df)
+    if show_strategies:
+        table = Table(show_header=True, header_style="bold magenta", box=box.SIMPLE, show_footer=True)
+        table.add_column("Group Name", style="bold", footer="TOTAL")
+        table.add_column("Net Value", justify="right")
+        table.add_column("Net Open", justify="right")
+        table.add_column("P&L $", justify="right")
+        table.add_column("P&L %", justify="right")
 
-            # Clear screen and build a table
-            console.clear()
-            header_text = Text("Portfolio Strategy Monitor", style="bold underline")
-            console.rule(header_text)
+        total_current = 0.0
+        total_open = 0.0
+        any_quoted = False
 
-            # Display CSV file information
-            file_info = Text(f"Data Source: {DATA_FILE}", style="bold yellow")
-            console.print(file_info)
+        for _, row in strategy_metrics.iterrows():
+            open_str = f"{row['net_open_price']:.2f}"
+            if not row["all_quoted"]:
+                table.add_row(
+                    str(row["group_name"]),
+                    "[dim]...[/dim]",
+                    open_str,
+                    "[dim]waiting[/dim]",
+                    "[dim]--[/dim]",
+                )
+                continue
 
-            # Conditionally display Strategy table with P&L
-            if show_strategies:
-                table = Table(show_header=True, header_style="bold magenta", box=box.SIMPLE)
-                table.add_column("Group Name", style="dim", width=12)
-                table.add_column("Net Credit/Debit", justify="right")
-                table.add_column("Net Open Price", justify="right")  # New Column
-                table.add_column("P&L Amount", justify="right")
-                table.add_column("P&L %", justify="right")
+            any_quoted = True
+            total_current += float(row["current_net"])
+            total_open += float(row["net_open_price"])
 
-                for idx, row in strategy_metrics.iterrows():
-                    previous_net = previous_metrics.get(row['group_name'], row['current_net'])
+            pl_amt = float(row["pl_amount"])
+            pl_pct = float(row["pl_percentage"])
+            color = "green" if pl_amt > 0 else "red" if pl_amt < 0 else "white"
 
-                    # Determine color based on P&L Amount
-                    if row['pl_amount'] > 0:
-                        color = "green"
-                    elif row['pl_amount'] < 0:
-                        color = "red"
-                    else:
-                        color = "white"
+            table.add_row(
+                str(row["group_name"]),
+                f"{row['current_net']:.2f}",
+                open_str,
+                f"[{color}]{pl_amt:+.2f}[/{color}]",
+                f"[{color}]{pl_pct:+.2f}%[/{color}]",
+            )
 
-                    # Format P&L Amount and Percentage
-                    pl_amount_str = f"[{color}]{row['pl_amount']:.2f}[/{color}]"
-                    pl_percentage_str = f"[{color}]{row['pl_percentage']:.2f}%[/{color}]"
+        if any_quoted:
+            total_pl = total_current - total_open
+            total_pct = (total_pl / abs(total_open)) * 100 if total_open != 0 else 0.0
+            total_color = "green" if total_pl > 0 else "red" if total_pl < 0 else "white"
+            table.columns[1].footer = f"{total_current:.2f}"
+            table.columns[2].footer = f"{total_open:.2f}"
+            table.columns[3].footer = f"[{total_color}]{total_pl:+.2f}[/{total_color}]"
+            table.columns[4].footer = f"[{total_color}]{total_pct:+.2f}%[/{total_color}]"
 
-                    table.add_row(
-                        row['group_name'],
-                        f"{row['current_net']:.2f}",
-                        f"{row['net_open_price']:.2f}",  # New Data Field
-                        pl_amount_str,
-                        pl_percentage_str
-                    )
+        renderables.append(table)
 
-                    # Update previous metrics
-                    previous_metrics[row['group_name']] = row['current_net']
+    if show_details:
+        detail_table = Table(show_header=True, header_style="bold cyan", box=box.SIMPLE)
+        detail_table.add_column("Group Name", style="dim")
+        detail_table.add_column("Symbol", style="bold")
+        detail_table.add_column("Qty", justify="right")
+        detail_table.add_column("Open", justify="right")
+        detail_table.add_column("Mark", justify="right")
 
-                console.print(table)
+        for _, row in df.iterrows():
+            sym = row["streamer_symbol"]
+            current_price = row["market_price"]
+            if pd.isna(current_price):
+                mark_str = "[dim]--[/dim]"
+            else:
+                current_val = float(current_price)
+                prev_price = previous_prices.get(sym)
+                if prev_price is not None and current_val > prev_price:
+                    color = "green"
+                elif prev_price is not None and current_val < prev_price:
+                    color = "red"
+                else:
+                    color = "white"
+                mark_str = f"[{color}]{current_val:.2f}[/{color}]"
+                previous_prices[sym] = current_val
 
-            # Conditionally display Detail table
-            if show_details:
-                detail_table = Table(show_header=True, header_style="bold cyan", box=box.SIMPLE)
-                detail_table.add_column("Group Name", style="dim", width=12)
-                detail_table.add_column("Symbol", style="bold")
-                detail_table.add_column("Quantity", justify="right")
-                detail_table.add_column("Market Price", justify="right")
+            qty_val = float(row["quantity"])
+            detail_table.add_row(
+                str(row["group_name"]),
+                str(sym),
+                f"{qty_val:g}",
+                f"{float(row['open_price']):.2f}",
+                mark_str,
+            )
 
-                for idx, row in df.iterrows():
-                    current_price = row['market_price']
-                    prev_price = previous_prices[row['streamer_symbol']]
+        renderables.append(detail_table)
 
-                    # Determine color based on price change
-                    if current_price > prev_price:
-                        color = "green"
-                    elif current_price < prev_price:
-                        color = "red"
-                    else:
-                        color = "white"
+    current_time = datetime.now().strftime("%H:%M:%S")
+    if last_update_time is None:
+        update_str = "waiting for first quote..."
+    else:
+        seconds_since = (datetime.now() - last_update_time).seconds
+        update_str = f"{seconds_since}s ago"
 
-                    detail_table.add_row(
-                        row['group_name'],
-                        row['streamer_symbol'],
-                        str(row['quantity']),
-                        f"[{color}]{current_price:.2f}[/{color}]"
-                    )
+    renderables.append(Text(f"Current time: {current_time} | Last quote: {update_str}"))
+    renderables.append(
+        Panel(
+            Text("Press Ctrl+C to quit", justify="center", style="bold white on blue"),
+            title="Instruction",
+        )
+    )
+    return Group(*renderables)
 
-                    # Update previous prices
-                    previous_prices[row['streamer_symbol']] = current_price
 
-                console.print(detail_table)
+async def async_main(
+    data_file: str,
+    use_live: bool,
+    show_strategies: bool,
+    show_details: bool,
+) -> None:
+    """Main asynchronous loop to stream quotes and update the terminal dashboard."""
+    async with await RenewableSession() as session:
+        if use_live:
+            df = await load_live_positions_df(session)
+            source_label = f"Live Account ({session.get_account().account_number})"
+        else:
+            df = pd.read_csv(data_file)
+            source_label = data_file
 
-            # Display current time without seconds and seconds since last update
-            current_time = datetime.now().strftime("%H:%M")
-            seconds_since_last_update = (datetime.now() - last_update_time).seconds
-            update_message = f"Current time: {current_time} | Last update: {seconds_since_last_update}s ago"
+        if df.empty:
+            console.print("[yellow]No option positions found to monitor.[/yellow]")
+            return
 
-            console.print(update_message)
+        df["market_price"] = pd.NA
+        symbol_list = df["streamer_symbol"].dropna().unique().tolist()
+        prices: Dict[str, Decimal] = {}
+        previous_prices: dict[str, float | None] = {sym: None for sym in symbol_list}
+        update_event = asyncio.Event()
+        last_update_time: datetime | None = None
 
-            # Press Ctrl+C message
-            quit_message = Panel(Text("Press Ctrl+C to quit", justify="center", style="bold white on blue"), title="Instruction")
-            console.print(quit_message)
+        async with DXLinkStreamer(session) as streamer:
+            await streamer.subscribe(Quote, symbol_list)
+            quote_task = asyncio.create_task(process_quotes(streamer, prices, update_event))
 
-            await asyncio.sleep(1)  # Keep refreshing every second for real-time updates
+            try:
+                with Live(
+                    build_dashboard(
+                        df,
+                        previous_prices,
+                        source_label,
+                        last_update_time,
+                        show_strategies,
+                        show_details,
+                    ),
+                    console=console,
+                    refresh_per_second=2,
+                    screen=True,
+                ) as live:
+                    while True:
+                        try:
+                            await asyncio.wait_for(update_event.wait(), timeout=1.0)
+                            update_event.clear()
+                            last_update_time = datetime.now()
+                        except asyncio.TimeoutError:
+                            pass
 
-def main():
+                        for symbol, price in list(prices.items()):
+                            df.loc[df["streamer_symbol"] == symbol, "market_price"] = float(price)
+
+                        live.update(
+                            build_dashboard(
+                                df,
+                                previous_prices,
+                                source_label,
+                                last_update_time,
+                                show_strategies,
+                                show_details,
+                            )
+                        )
+            finally:
+                quote_task.cancel()
+                await asyncio.gather(quote_task, return_exceptions=True)
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description="Real-time Option Tickers Display")
     parser.add_argument(
-        '--strategies',
-        action='store_true',
-        help='Display the strategy table'
+        "--strategies",
+        action="store_true",
+        help="Display the strategy table",
     )
     parser.add_argument(
-        '--details',
-        action='store_true',
-        help='Display the details table'
+        "--details",
+        action="store_true",
+        help="Display the leg details table",
+    )
+    parser.add_argument(
+        "--file",
+        default=DATA_FILE,
+        help=f"Watchlist CSV file (default: {DATA_FILE})",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Fetch open positions directly from your Tastytrade account (grouped by spread)",
     )
     args = parser.parse_args()
 
-    # Determine which tables to display
     if not args.strategies and not args.details:
-        # Default behavior: display strategies only
         show_strategies = True
         show_details = False
     else:
         show_strategies = args.strategies
         show_details = args.details
 
-    session = RenewableSession()
-    df = pd.read_csv(DATA_FILE)
-    df['market_price'] = 0.0
-    prices: Dict[str, Decimal] = {}
-
     try:
-        asyncio.run(async_main(df, prices, session, show_strategies, show_details))
+        asyncio.run(async_main(args.file, args.live, show_strategies, show_details))
     except KeyboardInterrupt:
         console.print("\n[bold red]Exiting...[/bold red]")
+
 
 if __name__ == "__main__":
     main()

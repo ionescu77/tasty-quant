@@ -324,13 +324,13 @@ async def main():
 
         # Create a TastyTrade session with error handling
         try:
-            session = RenewableSession()
+            session = await RenewableSession()
         except Exception as e:
             logging.exception(f"Failed to create TastyTrade session: {e}")
             sys.exit(1)
 
         # Start the streamer and manage tasks
-        async with DXLinkStreamer(session) as streamer:
+        async with session, DXLinkStreamer(session) as streamer:
             try:
                 await streamer.subscribe(Quote, symbols)
                 logging.info(f"Subscribed to quotes for symbols: {symbols}")

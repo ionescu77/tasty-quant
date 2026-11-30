@@ -77,7 +77,7 @@ async def process_quotes(streamer: DXLinkStreamer, prices: dict[str, Decimal], u
             prices[quote.event_symbol] = market_price
         update_event.set()  # Notify an update has occurred
 
-async def async_main(df, prices: Dict[str, Decimal], session, show_strategies: bool):
+async def async_main(df, prices: Dict[str, Decimal], show_strategies: bool):
     """Main asynchronous loop to update and display strategy metrics."""
     previous_metrics = {}
     symbol_list = df['streamer_symbol'].tolist()
@@ -85,7 +85,7 @@ async def async_main(df, prices: Dict[str, Decimal], session, show_strategies: b
     update_event = asyncio.Event()
     last_update_time = datetime.now()
 
-    async with DXLinkStreamer(session) as streamer:
+    async with await RenewableSession() as session, DXLinkStreamer(session) as streamer:
         await streamer.subscribe(Quote, symbol_list)
         asyncio.create_task(process_quotes(streamer, prices, update_event))
 
@@ -171,7 +171,6 @@ def main():
     )
     args = parser.parse_args()
 
-    session = RenewableSession()
     df = pd.read_csv(DATA_FILE)
     df['market_price'] = 0.0
     prices: Dict[str, Decimal] = {}
@@ -182,7 +181,7 @@ def main():
         profiler.enable()
 
     try:
-        asyncio.run(async_main(df, prices, session, show_strategies=True))
+        asyncio.run(async_main(df, prices, show_strategies=True))
     except KeyboardInterrupt:
         console.print("\n[bold red]Exiting...[/bold red]")
     finally:
