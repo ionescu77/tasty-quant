@@ -6,10 +6,7 @@ import pandas as pd
 from tastytrade import Session, DXLinkStreamer
 from tastytrade.dxfeed import Quote
 
-import os
-
-TASTYTRADE_USERNAME = os.environ['TASTY_USER']
-TASTYTRADE_PASSWORD = os.environ['TASTY_PASS']
+from utils import RenewableSession
 
 
 async def process_quotes(streamer: DXLinkStreamer, prices: Dict[str, Decimal]):
@@ -29,12 +26,11 @@ def calculate_strategy_net_credit_debit(df: pd.DataFrame) -> pd.DataFrame:
 
 
 async def main():
-    session = Session(TASTYTRADE_USERNAME, TASTYTRADE_PASSWORD)
     df = pd.read_csv("data/positions-watchlist.csv")
     df['market_price'] = 0.0
     symbol_list = df['streamer_symbol'].tolist()
     prices: Dict[str, Decimal] = {}
-    async with DXLinkStreamer(session) as streamer:
+    async with await RenewableSession() as session, DXLinkStreamer(session) as streamer:
         await streamer.subscribe(Quote, symbol_list)
         
         quote_task = asyncio.create_task(process_quotes(streamer, prices))

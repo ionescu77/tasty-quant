@@ -1,2 +1,5 @@
-tastytrade
+tastytrade>=13.2.3
+tastytrade-cli>=1.5.0
 rich
+pandas
+PyYAML
