@@ -1,183 +1,143 @@
 # tasty-quant
-Some tools and helpers for tastytrade.
+Tools and helpers for tracking Tastytrade equity option positions and debit/credit spreads using the `tastytrade` Python SDK (`>= 13.2`) and `tastytrade-cli` (`tt`).
 
-Thanks to
+Thanks to:
 | * | URL |
 | --- | --- |
-| sdk and cli | https://github.com/tastyware/tastytrade-cli |
-| from tstytrade Reddit | https://gist.github.com/dboonstra/f081e3d439bf3559af6e2ede22b3481f |
+| SDK & CLI | https://github.com/tastyware/tastytrade-cli |
+| Initial spread-watch inspiration | https://gist.github.com/dboonstra/f081e3d439bf3559af6e2ede22b3481f |
 
 <img width="852" alt="spread-watch-commander" src="https://github.com/user-attachments/assets/998abf8c-3b24-449e-b41d-870e26132eee" />
 
+---
 
+## Authentication (OAuth2)
 
-## spread-watch-commander.py
-```bash
-spread-watch-commander.py
-```
-Inspired by Midnight Commander
+Tastytrade replaced legacy username/password logins with **OAuth2** (`client_secret` + `refresh_token`).
 
-It will display and update the prices for your option-stragies.
+1. Log in at `my.tastytrade.com` → **Manage** → **My Profile** → **API** → **OAuth Applications** → **+ New OAuth client**.
+   - **Redirect URI**: `http://localhost` (placeholder required by the form).
+   - **Scopes**: `read`, `openid` (and `trade` if you want to place/manage orders via `tt`).
+   - Save the **Client Secret** (shown once), then click **Create Grant** to mint and save your **Refresh Token**.
 
-You should add your positions to the file
-`./data/portfolio-watchlist.csv`
-or use
-
-```bash
-python positions_with_streamer_symbols.py --export-csv
-```
-
-to generate the file based on your current TastyTrade portfolio positions.
-
-A sample `data/sample-watch.csv` is provided as an example.
-
-### **Usage Examples:**
-
-   - **Default (Display Strategies Only):**
+2. Provide credentials in one of three ways (checked in this order by [utils.py](utils.py)):
+   - **Environment variables**:
      ```bash
-     python spread-watch-commander.py
+     export TT_SECRET="your-client-secret"
+     export TT_REFRESH="your-refresh-token"
      ```
-
-   - **Display Details Only:**
-     ```bash
-     python spread-watch-commander.py --details
+   - **Config file** (`~/.config/ttcli/ttcli.cfg`, shared with `tt` CLI):
+     ```ini
+     [general]
+     client_secret = your-client-secret
+     refresh_token = your-refresh-token
+     # default-account = 5WX01234
      ```
+   - **Interactive prompt**: if neither is set, running any script in a terminal prompts for both values and offers to save them to `~/.config/ttcli/ttcli.cfg` (`chmod 600`).
 
-   - **Display Both Strategies and Details:**
-     ```bash
-     python spread-watch-commander.py --strategies --details
-     ```
+---
 
-### **Example Output**
+## Tools Overview
+
+### 1. `positions_with_streamer_symbols.py`
+
+Queries your open Tastytrade positions, resolves each option's DXLink streamer symbol, and optionally exports `data/positions-watchlist.csv`.
 
 ```bash
-────────────────────── Portfolio Strategy Monitor ─────────────────────────
-Data Source: data/positions-watchlist.csv
-
-  Group Name     Net Credit/Debit   Net Open Price   P&L Amount     P&L %
- ──────────────────────────────────────────────────────────────────────────
-  AAPL                       0.02             0.07        -0.05   -71.43%
-  BAC                        1.05             1.00         0.05     5.00%
-  BCS                        1.75             1.35         0.40    29.63%
-  UBER                       2.32             1.80         0.52    29.17%
-  YOU                        1.75             2.20        -0.45   -20.45%
-
-Current time: 17:34 | Last update: 0s ago
-╭────────────────────────────── Instruction ──────────────────────────────╮
-│                          Press Ctrl+C to quit                           │
-╰─────────────────────────────────────────────────────────────────────────╯
-```
-
-## positions_with_streamer_symbols.py
-```bash
-positions_with_streamer_symbols.py
-```
-We needed a way to find out the DX Feed streamer symbols for your portfolio, so run this to display your positions:
-
-```bash
+# Display positions grouped by underlying ticker
 python positions_with_streamer_symbols.py
-                    Positions with Streamer Symbols
-┏━━━━┳━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━┳━━━━━┳━━━━━━━━━━━━━━━┓
-┃ #  ┃ Symbol                ┃ Streamer Symbol  ┃ Qty ┃ Position Type ┃
-┡━━━━╇━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━╇━━━━━╇━━━━━━━━━━━━━━━┩
-│ 1  │ AAPL  250117C00245000 │ .AAPL250117C245  │   1 │     Long      │
-│ 2  │ AAPL  250117C00250000 │ .AAPL250117C250  │  -1 │     Short     │
-│ 3  │ BHP   250117C00052500 │ .BHP250117C52.5  │   1 │     Long      │
-│ 4  │ BHP   250117C00055000 │ .BHP250117C55    │  -1 │     Short     │
-│ 5  │ MU    250321C00105000 │ .MU250321C105    │   1 │     Long      │
-│ 6  │ MU    250321C00120000 │ .MU250321C120    │  -1 │     Short     │
-└────┴───────────────────────┴──────────────────┴─────┴───────────────┘
-```
 
-Using the `--export-csv` parameter will generate a csv file based on your TastyTrade portfolio.
-
-```bash
+# Export to data/positions-watchlist.csv grouped by underlying ticker
 python positions_with_streamer_symbols.py --export-csv
-                    Positions with Streamer Symbols
-┏━━━━┳━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━┳━━━━━┳━━━━━━━━━━━━━━━┓
-┃ #  ┃ Symbol                ┃ Streamer Symbol  ┃ Qty ┃ Position Type ┃
-┡━━━━╇━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━╇━━━━━╇━━━━━━━━━━━━━━━┩
-│ 1  │ AAPL  250117C00245000 │ .AAPL250117C245  │   1 │     Long      │
-│ 2  │ AAPL  250117C00250000 │ .AAPL250117C250  │  -1 │     Short     │
-│ 3  │ BHP   250117C00052500 │ .BHP250117C52.5  │   1 │     Long      │
-│ 4  │ BHP   250117C00055000 │ .BHP250117C55    │  -1 │     Short     │
-│ 5  │ MU    250321C00105000 │ .MU250321C105    │   1 │     Long      │
-│ 6  │ MU    250321C00120000 │ .MU250321C120    │  -1 │     Short     │
-└────┴───────────────────────┴──────────────────┴─────┴───────────────┘
 
-Portfolio Position with Symbols saved to data/positions-watchlist.csv
+# Export grouped by individual spread (underlying + expiration + C/P + strikes)
+python positions_with_streamer_symbols.py --group-by spread --export-csv
 ```
 
-# spread-watch.py
+> **Tip:** Use `--group-by spread` if you hold multiple spreads on the same underlying (different expirations or strikes) so they are tracked separately instead of being combined.
+
+---
+
+### 2. `spread-watch-commander.py`
+
+A flicker-free terminal dashboard (built with `rich.live.Live`) that streams real-time DXLink quotes and displays strategy mark-to-market value and P&L.
+
+- **From `data/positions-watchlist.csv` (default):**
+  ```bash
+  # Strategy summary table only (default)
+  python spread-watch-commander.py
+
+  # Leg details table only
+  python spread-watch-commander.py --details
+
+  # Both strategy summary and leg details
+  python spread-watch-commander.py --strategies --details
+
+  # Custom watchlist CSV
+  python spread-watch-commander.py --file data/sample-watchlist.csv.txt --strategies --details
+  ```
+
+- **Directly from your live Tastytrade account (auto-grouped by spread, no CSV needed):**
+  ```bash
+  python spread-watch-commander.py --live --strategies --details
+  ```
+
+Press `Ctrl+C` to exit cleanly.
+
+---
+
+### 3. `tasty-quote-streamer.py`
+
+Background quote logger configured via [tasty-quote-streamer.yaml](tasty-quote-streamer.yaml) that subscribes to symbols in `data/positions-watchlist.csv` and appends snapshots every 60 seconds to:
+- `data/strategy-mtm-YYYYMMDD.csv`
+- `data/positions-quotes-YYYYMMDD.csv`
 
 ```bash
-spread-watch.py
+# Start manually (or use start_script.sh / generate_crontab.py)
+python tasty-quote-streamer.py
+
+# Graceful stop using PID file (tmp/tasty-quote-streamer.pid)
+python shutdown_script.py
 ```
-This sample script was found on reddit, it will generate following output:
+
+---
+
+### 4. `tasty-dashboard.py`
+
+Streamlit + Plotly dashboard for exploring recorded quote and MTM CSVs in `data/`.
 
 ```bash
-python spread-watch.py
-Updating Market Prices...
-Net Credit/Debit Per Strategy:
-  group_name  net_value
-0       AAPL      0.325
-1         MU      3.770
-2        bhp      0.000
-  group_name  streamer_symbol  quantity  market_price
-0       AAPL  .AAPL250117C250        -1         0.115
-1       AAPL  .AAPL250117C245         1         0.440
-2         MU    .MU250321C105         1         6.300
-3         MU    .MU250321C120        -1         2.530
-4        bhp    .BHP250117C55        -1         0.025
-5        bhp  .BHP250117C52.5         1         0.025
+streamlit run tasty-dashboard.py
 ```
 
-# Install
-- git clone repo
-```
+---
+
+### 5. Other CLI Helpers
+
+- `tt`: Official `tastytrade-cli` command installed in the virtualenv (e.g., `tt pf balance`, `tt option chain SPY`, `tt --help`).
+- `display_strategies.py` / `display_positions.py`: Focused Rich terminal views reading `data/positions-watchlist.csv`.
+- `spread-watch.py`: Minimal 60-second console quote printer reading `data/positions-watchlist.csv`.
+
+A sample watchlist format is available in [data/sample-watchlist.csv.txt](data/sample-watchlist.csv.txt).
+
+---
+
+## Installation
+
+```bash
 git clone git@github.com:ionescu77/tasty-quant.git
-```
-- change direcory
-```
 cd tasty-quant
-```
-- setup venv
-```
 python3 -m venv .
-```
-- source venv
-```bash
 source bin/activate
-```
-- install requirements
-```
 pip install -r requirements.txt
-```
-- edit the positions in the portfolio file
-```
-./data/portfolio-watchlist.csv
-```
-- run app
-```
-python spread-watch-commander.py
+
+# Optional: for Streamlit dashboard
+pip install -r tasty-dashboard.req
 ```
 
-# Optional
-- set user environment variables (better not to write in a file)
-- I prefer to enter manually
+---
 
-> Note:
->
-> For `positions_with_streamer_symbols.py` I have used the RenewableSession() implementation from tastytrade utils.py
-> I need to implement this also for the `spread-watch-commander.py`
-
-```bash
-export TASTY_USER="your-tasty-username"
-export TASTY_PASS="your-tasty-password"
-```
-
-# To-Do
-- [ ] generate the `watchlist.csv` from the user portfolio (take into account multiple `Account`s sic)
-- [ ] add the tickers to a DB (sqlite or TimeSeriesDB?)
-- [ ] Create a GUI (Streamlit?) for ticker history & portfolio heatmap
-- [ ] etc.
+## To-Do
+- [ ] Improve debit spread grouping for multi-spread same-expiration positions and show DTE / max profit %
+- [ ] Upgrade `tasty-dashboard.py` charts for cleaner spread-level visualization and `pandas` 3 / Streamlit compatibility
+- [ ] Support auto-refreshing active positions and daily file rollover in `tasty-quote-streamer.py`
