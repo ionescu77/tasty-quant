@@ -146,3 +146,37 @@ class RenewableSession(_TTCLIRenewableSession):
             pickle.dump(self.serialize(), f)
         logger.debug("Logged in with new session, cached for next login.")
         return self
+
+    def get_account(self, account_number: str | None = None) -> Account:
+        """
+        Select an open Tastytrade account by explicit argument, TT_ACCOUNT env var,
+        ttcli.cfg default-account, or interactive prompt.
+        """
+        target = (
+            account_number
+            or os.getenv("TT_ACCOUNT")
+            or self.config.get("general", "default-account", fallback=None)
+        )
+        if target:
+            target = target.strip()
+            try:
+                return next(a for a in self.accounts if a.account_number == target)
+            except StopIteration:
+                print_warning(
+                    f"Configured account '{target}' not found among open accounts."
+                )
+
+        if len(self.accounts) == 1:
+            return self.accounts[0]
+
+        for i, acc in enumerate(self.accounts):
+            suffix = " (default)" if i == 0 else ""
+            print(f"{i + 1}) {acc.account_number} {acc.nickname}{suffix}")
+        choice = 0
+        while choice not in range(1, len(self.accounts) + 1):
+            try:
+                raw = input("Please choose an account: ")
+                choice = int(raw)
+            except ValueError:
+                return self.accounts[0]
+        return self.accounts[choice - 1]
